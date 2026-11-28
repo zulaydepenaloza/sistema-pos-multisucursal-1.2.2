@@ -121,8 +121,17 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // Enable CORS and preflight handling for all /api routes
+const ALLOWED_ORIGINS = process.env.CORS_ALLOWED_ORIGINS?.split(',').map(o => o.trim().toLowerCase()) || [
+  'http://localhost:5173',    // Vite dev server
+  'http://localhost:3000',    // Production server
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:3000',
+];
 app.use('/api', (req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  const originLower = origin ? origin.toLowerCase() : '';
+  const isAllowedOrigin = origin ? ALLOWED_ORIGINS.includes(originLower) : false;
+  res.header('Access-Control-Allow-Origin', isAllowedOrigin ? origin : ALLOWED_ORIGINS[0]);
   res.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-token, x-requested-with');
   if (req.method === 'OPTIONS') {
@@ -486,6 +495,12 @@ app.post('/api/sync/state', (req, res) => {
 // API: Reinicio de fábrica en servidor (limpia pedidos web, catálogo e información fiscal)
 app.post('/api/system/factory-reset', (req, res) => {
   try {
+    const adminToken = String(req.headers['x-admin-token'] || req.body?.adminToken || '').trim();
+    const validSecret = (process.env.ADMIN_DEV_KEY || '').trim();
+    if (!validSecret || !adminToken || adminToken !== validSecret) {
+      return res.status(403).json({ success: false, error: 'Se requiere clave maestra de desarrollador para reiniciar el servidor.' });
+    }
+
     const { empresaConfig, tiendaConfig, sucursales, factoryResetAt } = req.body || {};
     const resetStamp = typeof factoryResetAt === 'string' && factoryResetAt ? factoryResetAt : new Date().toISOString();
     const sanitizedEmpresa =
@@ -518,7 +533,7 @@ app.post('/api/developer/verify-token', licenseRateLimiter, (req, res) => {
       (req.body && typeof req.body.token === 'string' ? req.body.token : '') ||
       (typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'] : '');
     const token = rawToken.trim();
-    const validSecret = (process.env.ADMIN_DEV_KEY || 'OmniPosDev2026MasterKey').trim();
+    const validSecret = (process.env.ADMIN_DEV_KEY || '').trim();
 
     if (!token) {
       return res.status(403).json({
@@ -548,10 +563,10 @@ app.post('/api/developer/verify-token', licenseRateLimiter, (req, res) => {
 app.get('/api/download-zip', (req, res) => {
   try {
     const devToken = (req.query.token as string) || (req.headers['x-admin-token'] as string);
-    const validSecret = process.env.ADMIN_DEV_KEY || 'OmniPosDev2026MasterKey';
+    const validSecret = (process.env.ADMIN_DEV_KEY || '').trim();
 
-    // Verify developer credential to prevent unauthorized source code downloads
-    if (!devToken || devToken !== validSecret) {
+    // Verify developer credential using timing-safe comparison
+    if (!devToken || !validSecret || !crypto.timingSafeEqual(Buffer.from(devToken.trim()), Buffer.from(validSecret))) {
       return res.status(403).json({
         success: false,
         error: 'Acceso denegado: Se requiere autorización de desarrollador para descargar el código fuente.',
@@ -604,9 +619,15 @@ app.get('/api/download-zip', (req, res) => {
 });
 
 // Ed25519 Asymmetric Cryptographic Signing Keys (Private Key strictly kept on Server)
-const ED25519_SECRET_KEY_HEX =
-  process.env.DEV_LICENSE_ED25519_SECRET_KEY ||
-  '50cbb06d4a2028f3c629ac174add60e0cea17976d10318569b571096f04b1b707ed10863ff7693b72c2c351ce688d2c55c0dda497a32e43b4603919921475431';
+// IMPORTANT: This MUST be set via DEV_LICENSE_ED25519_SECRET_KEY environment variable
+// The corresponding public key (for clients) is: 7ed10863ff7693b72c2c351ce688d2c55c0dda497a32e43b4603919921475431
+const ED25519_SECRET_KEY_HEX = process.env.DEV_LICENSE_ED25519_SECRET_KEY?.trim() || '';
+function validateEd25519SigningKey() {
+  if (!ED25519_SECRET_KEY_HEX || ED25519_SECRET_KEY_HEX.length !== 128) {
+    throw new Error('DEV_LICENSE_ED25519_SECRET_KEY environment variable must be set with a valid 64-byte hex string');
+  }
+}
+
 
 function signLicensePayloadEd25519(base64Payload: string, machineId: string): string {
   const secretKeyBytes = Uint8Array.from(Buffer.from(ED25519_SECRET_KEY_HEX, 'hex'));
@@ -621,9 +642,9 @@ app.post('/api/developer/license/generate', licenseRateLimiter, (req, res) => {
   try {
     const { machineId, empresa, rif, tipo, fechaEmision, fechaVencimiento, cajasMax, sucursalesMax, devSecret } = req.body;
     const token = devSecret || (req.headers['x-admin-token'] as string);
-    const validSecret = process.env.ADMIN_DEV_KEY || 'OmniPosDev2026MasterKey';
+    const validSecret = (process.env.ADMIN_DEV_KEY || '').trim();
 
-    if (!token || token !== validSecret) {
+    if (!token || !validSecret || token !== validSecret) {
       return res.status(403).json({
         success: false,
         error: 'Acceso denegado: Se requiere la clave maestra de desarrollador para emitir licencias.',
@@ -657,7 +678,9 @@ app.post('/api/developer/license/generate', licenseRateLimiter, (req, res) => {
     const activationKey = `ED2-${base64Payload}.${ed25519SigHex}`;
 
     // 2. Legacy signature for backwards compatibility / migration
-    const legacySecret = process.env.LICENSE_MASTER_KEY || 'POS_CRYPT_SEC_KEY_VAL_2026_MULTI_BRANCH_LATAM_G82X';
+    // Default legacy secret for development - should be unique per production deployment
+    const legacySecret = process.env.LICENSE_MASTER_KEY?.trim() || 'POS_CRYPT_SEC_KEY_VAL_2026_MULTI_BRANCH_LATAM_G82X';
+
     const legacyHash = crypto.createHash('sha256')
       .update(`${base64Payload}::${legacySecret}::${payload.machineId}`)
       .digest('hex');

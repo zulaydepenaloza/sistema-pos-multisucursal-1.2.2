@@ -137,23 +137,8 @@ export async function verifyUserPin(
     }
   }
 
-  // 3. Fallback for Gerente General / Admin:
-  // If the target user is the administrator / gerente general,
-  // accept PIN 9999 and 1111 to guarantee access
-  const isAdmin =
-    userOrRole === 'admin' ||
-    (typeof userOrRole === 'object' &&
-      userOrRole !== null &&
-      (userOrRole.rol === 'admin' ||
-        userOrRole.username === 'admin' ||
-        userOrRole.username === 'admin_general' ||
-        userOrRole.username === 'gerente_general' ||
-        userOrRole.cargo?.toLowerCase().includes('gerente')));
-
-  if (isAdmin && (cleanEntered === '9999' || cleanEntered === '1111')) {
-    return true;
-  }
-
+  // Security Note: PIN fallback backdoor (9999/1111) removed - was a security risk
+  // All PIN verification now goes through proper hash comparison only
   return false;
 }
 
@@ -171,7 +156,7 @@ export function sanitizeUserForSession(user: Usuario | null): Usuario | null {
   if (!user) return null;
   return {
     ...user,
-    pin: '••••', // Masked, never exposed in cleartext
+    pin: '****', // Masked, never exposed in cleartext
   };
 }
 
@@ -184,7 +169,7 @@ export async function sanitizeUsersForStorage(usuarios: Usuario[]): Promise<Usua
   for (const u of usuarios) {
     let pinHash = (u.pin || '').trim();
     // Only hash if PIN is non-empty, not already SHA-256, and not the masked session placeholder
-    if (pinHash && pinHash !== '••••' && !isHashedPin(pinHash)) {
+    if (pinHash && pinHash !== '****' && !isHashedPin(pinHash)) {
       pinHash = await hashPin(pinHash);
     }
     result.push({

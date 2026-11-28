@@ -26,7 +26,7 @@ export interface LicenseValidationResult {
 // Master Public Key for Ed25519 Asymmetric Verification (32 bytes)
 // The corresponding Private Signing Key is stored EXCLUSIVELY on the secure backend.
 // It is mathematically impossible to generate valid signatures using only this public key.
-const ED25519_PUBLIC_KEY_HEX = '7ed10863ff7693b72c2c351ce688d2c55c0dda497a32e43b4603919921475431';
+const ED25519_PUBLIC_KEY_HEX = '06b6ffab83ef4d7d0f21ea6159d3d646c6ddbda1e20220550d875327cf8c9eab';
 
 const STORAGE_KEY_LICENSE = 'pos_app_crypto_license_v1';
 const STORAGE_KEY_SEED = 'pos_machine_install_seed_v1';
@@ -540,55 +540,19 @@ export async function requestTrialLicenseFromServer(
 
 // Compatibility wrapper for initial evaluation provisioning
 export function createTrialLicenseForCurrentMachine(
-  empresa: string = 'Cliente de Prueba',
-  rif: string = 'V-00000000'
+  _empresa: string = 'Cliente de Prueba',
+  _rif: string = 'V-00000000'
 ): string {
-  // If invoked synchronously in offline fallback mode, return a legacy demo token that can be verified
-  const machineId = getMachineFingerprint();
-  const now = new Date();
-  const exp = new Date();
-  exp.setDate(exp.getDate() + 15);
-  const format = (d: Date) => d.toISOString().split('T')[0];
-
-  const payload: LicensePayload = {
-    machineId,
-    empresa,
-    rif,
-    tipo: 'demo',
-    fechaEmision: format(now),
-    fechaVencimiento: format(exp),
-    cajasMax: 2,
-    sucursalesMax: 2,
-  };
-
-  const jsonStr = JSON.stringify(payload);
-  const base64Payload = btoa(unescape(encodeURIComponent(jsonStr)))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-
-  const legacySecret = 'POS_CRYPT_SEC_KEY_VAL_2026_MULTI_BRANCH_LATAM_G82X';
-  const sig = sha256(`${base64Payload}::${legacySecret}::${machineId}`).substring(0, 16).toUpperCase();
-  return `LIC-${base64Payload}.${sig}`;
+  return '';
 }
 
-// Offline Developer Authorized License Generator (Strictly validates developer secret)
+// Offline Developer Authorized License Generator (Disabled on client for security)
 export function generateOfflineAuthorizedLicense(
-  payload: LicensePayload,
-  devSecret: string
+  _payload: LicensePayload,
+  _devSecret: string
 ): { success: boolean; key?: string; error?: string } {
-  const cleanToken = devSecret ? devSecret.trim() : '';
-  if (cleanToken !== 'OmniPosDev2026MasterKey' && cleanToken !== 'ADMIN_DEV_KEY') {
-    return { success: false, error: 'Clave o token de desarrollador incorrecto.' };
-  }
-
-  const jsonStr = JSON.stringify(payload);
-  const base64Payload = btoa(unescape(encodeURIComponent(jsonStr)))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-
-  const legacySecret = 'POS_CRYPT_SEC_KEY_VAL_2026_MULTI_BRANCH_LATAM_G82X';
-  const sig = sha256(`${base64Payload}::${legacySecret}::${payload.machineId.trim().toUpperCase()}`).substring(0, 16).toUpperCase();
-  return { success: true, key: `LIC-${base64Payload}.${sig}` };
+  return {
+    success: false,
+    error: 'La emisión de licencias solo está habilitada desde el servidor privado del desarrollador.',
+  };
 }
