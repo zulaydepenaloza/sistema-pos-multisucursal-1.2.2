@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import nacl from 'tweetnacl';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { normalizeParsedInvoiceData } from './src/lib/invoiceUtils';
 
 const rootDir = process.cwd();
 
@@ -1353,7 +1354,8 @@ const INVOICE_RESPONSE_SCHEMA = {
     },
     condicionPago: {
       type: Type.STRING,
-      description: 'Condición de pago: contado o credito',
+      enum: ['contado', 'credito'],
+      description: 'Condición de pago normalizada: exactamente contado o credito',
     },
     items: {
       type: Type.ARRAY,
@@ -1417,28 +1419,6 @@ const INVOICE_RESPONSE_SCHEMA = {
   required: ['proveedorNombre', 'numeroFactura', 'items', 'totalFactura'],
 };
 
-function normalizeParsedInvoiceData(parsedData: any) {
-  if (parsedData.condicionPago === 'credito' || parsedData.fechaVencimiento || parsedData.diasCredito) {
-    if (!parsedData.condicionPago) parsedData.condicionPago = 'credito';
-
-    const emision = parsedData.fechaFactura ? new Date(parsedData.fechaFactura) : new Date();
-    if (parsedData.fechaVencimiento && parsedData.fechaFactura) {
-      const vcto = new Date(parsedData.fechaVencimiento);
-      const diffDays = Math.round((vcto.getTime() - emision.getTime()) / (1000 * 3600 * 24));
-      if (diffDays > 0) {
-        parsedData.diasCredito = diffDays;
-      }
-    } else if (parsedData.diasCredito && parsedData.diasCredito > 0 && parsedData.fechaFactura) {
-      const vcto = new Date(emision.getTime() + parsedData.diasCredito * 24 * 3600 * 1000);
-      parsedData.fechaVencimiento = vcto.toISOString().split('T')[0];
-    } else if (parsedData.condicionPago === 'credito') {
-      parsedData.diasCredito = parsedData.diasCredito || 7;
-      const vcto = new Date(emision.getTime() + parsedData.diasCredito * 24 * 3600 * 1000);
-      parsedData.fechaVencimiento = vcto.toISOString().split('T')[0];
-    }
-  }
-  return parsedData;
-}
 
 function mapGeminiInvoiceError(error: any): { status: number; message: string } {
   const rawMsg = String(error?.message || error || '');

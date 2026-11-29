@@ -1794,6 +1794,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
           tasaCambio={empresaConfig.tasaCambio}
           currentUser={currentUser}
           onApplyToManualCompra={(data) => {
+            const normalizedCondicion = data.condicionPago === 'contado' ? 'contado' : 'credito';
             const compraData: Omit<Compra, 'id'> = {
               proveedorId: data.proveedorId,
               proveedorNombre: data.proveedorNombre,
@@ -1801,7 +1802,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
               numeroFactura: data.numeroFactura,
               numeroControl: data.numeroControl,
               fecha: data.fechaFactura,
-              condicionPago: data.condicionPago,
+              fechaVencimiento: normalizedCondicion === 'credito' ? data.fechaVencimiento : undefined,
+              diasCredito: normalizedCondicion === 'credito' ? data.diasCredito : undefined,
+              condicionPago: normalizedCondicion,
               subtotalNeto: data.items.reduce((s, i) => s + i.subtotal, 0),
               baseImponible: data.items.filter((i) => !i.exentoIva).reduce((s, i) => s + i.subtotal, 0),
               montoExento: data.items.filter((i) => !!i.exentoIva).reduce((s, i) => s + i.subtotal, 0),

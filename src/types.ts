@@ -330,13 +330,16 @@ export interface TiendaConfig {
   whatsappContacto: string; // ej. "+58 412 1234567"
   mensajeBienvenida: string;
   costoDeliveryFijo: number; // USD
+  costoDeliveryBase?: number;
   deliveryGratisMinimo: number; // USD (0 si no aplica)
+  montoMinimoEnvioGratis?: number;
   permitePickup: boolean;
   permiteDelivery: boolean;
   bannerPromo?: string;
   pagoMovilBanco: string;
   pagoMovilTelefono: string;
   pagoMovilRif: string;
+  pagoMovilCedula?: string;
   zelleTitular: string;
   zelleCorreo: string;
   horarioAtencion?: string;

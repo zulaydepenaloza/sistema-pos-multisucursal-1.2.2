@@ -100,6 +100,13 @@ export const FirebaseSyncSettings: React.FC<FirebaseSyncSettingsProps> = ({
   };
 
   const handleUploadAllToCloud = async () => {
+    if (!cloudUser?.emailVerified) {
+      setStatusMessage({
+        text: 'Primero haz clic en "Conectar con Google" para autorizar la escritura en Firestore.',
+        type: 'error',
+      });
+      return;
+    }
     setIsSyncing(true);
     setStatusMessage({ text: 'Subiendo catálogo, tasas y configuración a Firestore...', type: 'info' });
     try {
@@ -130,6 +137,13 @@ export const FirebaseSyncSettings: React.FC<FirebaseSyncSettingsProps> = ({
   };
 
   const handleDownloadFromCloud = async () => {
+    if (!cloudUser?.emailVerified) {
+      setStatusMessage({
+        text: 'Primero haz clic en "Conectar con Google" para descargar datos desde Firestore.',
+        type: 'error',
+      });
+      return;
+    }
     setIsDownloading(true);
     setStatusMessage({ text: 'Descargando datos actuales desde Firebase Firestore...', type: 'info' });
     try {

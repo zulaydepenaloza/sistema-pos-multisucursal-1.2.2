@@ -27,6 +27,16 @@ import { findMatchingProveedor } from '../lib/validations';
 import { WholesalePackConverter } from './WholesalePackConverter';
 import { ensurePosSessionToken, buildPosAuthHeaders } from '../lib/posSession';
 import { fetchApi } from '../lib/apiFetch';
+import {
+  addDaysToYmd,
+  generateUniqueSku,
+  normalizeCondicionPago,
+  normalizeParsedInvoiceData,
+  NormalizedParsedItem,
+  prepareCatalogAndDetallesFromParsedItems,
+  resolveDefaultSucursalId,
+  toFiniteNumber,
+} from '../lib/invoiceUtils';
 
 interface ParsedItem {
   codigo_barras?: string;
@@ -171,16 +181,25 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
   const [selectedProveedorId, setSelectedProveedorId] = useState<number | 'new'>(proveedores[0]?.id || 1);
   const [newProveedorNombre, setNewProveedorNombre] = useState('');
   const [newProveedorRif, setNewProveedorRif] = useState('');
-  const [selectedSucursalId, setSelectedSucursalId] = useState<number>(3); // Default Almacén Central
+  const [selectedSucursalId, setSelectedSucursalId] = useState<number>(() =>
+    resolveDefaultSucursalId(sucursales, 3)
+  );
   const [editNumeroFactura, setEditNumeroFactura] = useState('');
   const [editNumeroControl, setEditNumeroControl] = useState('');
   const [editFechaFactura, setEditFechaFactura] = useState('');
   const [editCondicionPago, setEditCondicionPago] = useState<'contado' | 'credito'>('credito');
   const [editDiasCredito, setEditDiasCredito] = useState<number>(7);
   const [editFechaVencimiento, setEditFechaVencimiento] = useState<string>('');
-  const [editItems, setEditItems] = useState<ParsedItem[]>([]);
+  const [editItems, setEditItems] = useState<NormalizedParsedItem[]>([]);
   const [convertItemIndex, setConvertItemIndex] = useState<number | null>(null);
   const [showPhotoPreviewInReview, setShowPhotoPreviewInReview] = useState<boolean>(true);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [editingCell, setEditingCell] = useState<{
+    idx: number;
+    field: 'cantidad' | 'precio_unitario' | 'pvp_sugerido';
+    raw: string;
+  } | null>(null);
 
   // Helper: sync due date when credit days change
   const handleSetDiasCredito = (days: number) => {
@@ -220,10 +239,29 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
   const activeRunIdRef = useRef<number>(0);
 
   useEffect(() => {
+    if (sucursales.length > 0 && !sucursales.some((s) => s.id === selectedSucursalId)) {
+      setSelectedSucursalId(resolveDefaultSucursalId(sucursales, 3));
+    }
+  }, [sucursales, selectedSucursalId]);
+
+  useEffect(() => {
     if (!isOpen) {
       activeRunIdRef.current += 1;
       setIsProcessing(false);
       setProcessingStatus('');
+      setParsedData(null);
+      setSelectedFile(null);
+      setFilePreview(null);
+      setEditItems([]);
+      setErrorMessage(null);
+      setValidationError(null);
+      setConvertItemIndex(null);
+      setEditingCell(null);
+      setIsSubmitting(false);
+    } else {
+      setSelectedSucursalId((prev) =>
+        sucursales.some((s) => s.id === prev) ? prev : resolveDefaultSucursalId(sucursales, 3)
+      );
     }
     return () => {
       activeRunIdRef.current += 1;
@@ -255,45 +293,26 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
     }
   };
 
-  const setupParsedData = (data: ParsedInvoiceData) => {
-    setParsedData(data);
-    setEditNumeroFactura(data.numeroFactura || `FAC-${Math.floor(1000 + Math.random() * 9000)}`);
-    setEditNumeroControl(data.numeroControl || '');
-    
-    const emisionStr = data.fechaFactura || new Date().toISOString().split('T')[0];
+  const setupParsedData = (rawData: ParsedInvoiceData) => {
+    const normalized = normalizeParsedInvoiceData(rawData);
+    setValidationError(null);
+    setEditingCell(null);
+    setParsedData(normalized);
+    setEditNumeroFactura(normalized.numeroFactura || `FAC-${Math.floor(1000 + Math.random() * 9000)}`);
+    setEditNumeroControl(normalized.numeroControl || '');
+
+    const emisionStr = normalized.fechaFactura || new Date().toISOString().split('T')[0];
     setEditFechaFactura(emisionStr);
-    setEditCondicionPago(data.condicionPago || 'credito');
+    setEditCondicionPago(normalized.condicionPago);
 
-    // Calculate exact credit days from AI extracted dates or explicit credit days
-    let days = data.diasCredito;
-    let vctoStr = data.fechaVencimiento;
-
-    if (vctoStr && emisionStr) {
-      const emisionDate = new Date(emisionStr + 'T12:00:00Z');
-      const vctoDate = new Date(vctoStr + 'T12:00:00Z');
-      const diffDays = Math.round((vctoDate.getTime() - emisionDate.getTime()) / (1000 * 3600 * 24));
-      if (diffDays > 0) {
-        days = diffDays;
-      }
-    }
-
-    if (!days || days <= 0) {
-      days = 7; // Default initial credit days
-    }
-
-    if (!vctoStr) {
-      const baseDate = new Date(emisionStr + 'T12:00:00Z');
-      const vcto = new Date(baseDate.getTime() + days * 24 * 3600 * 1000);
-      vctoStr = vcto.toISOString().split('T')[0];
-    }
+    const days = normalized.diasCredito && normalized.diasCredito > 0 ? normalized.diasCredito : 7;
+    const vctoStr = normalized.fechaVencimiento || addDaysToYmd(emisionStr, days);
 
     setEditDiasCredito(days);
     setEditFechaVencimiento(vctoStr);
 
-    const provNombre = (data.proveedorNombre || 'Proveedor de la Factura').trim();
-
-    // Check if supplier exists using normalized RIF and normalized business name
-    const matchingProv = findMatchingProveedor(proveedores, provNombre, data.proveedorRif);
+    const provNombre = (normalized.proveedorNombre || 'Proveedor de la Factura').trim();
+    const matchingProv = findMatchingProveedor(proveedores, provNombre, normalized.proveedorRif);
 
     if (matchingProv) {
       setSelectedProveedorId(matchingProv.id);
@@ -302,23 +321,47 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
     } else {
       setSelectedProveedorId('new');
       setNewProveedorNombre(provNombre);
-      setNewProveedorRif(data.proveedorRif || 'J-00000000-0');
+      setNewProveedorRif(normalized.proveedorRif || 'J-00000000-0');
     }
 
-    // Map items with PVP and matching check
-    const mappedItems: ParsedItem[] = (data.items || []).map((item) => {
-      const desc = (item.descripcion || '').trim();
+    const usedCodes = new Set<string>(
+      productos.map((p) => (p.codigo_barras || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const skuStamp = Date.now().toString().slice(-6);
+
+    const mappedItems: NormalizedParsedItem[] = normalized.items.map((item, idx) => {
+      const desc = item.descripcion.trim() || `Producto Facturado #${idx + 1}`;
+      const rawCode = (item.codigo_barras || '').trim();
       const existing = productos.find(
         (p) =>
-          (item.codigo_barras && p.codigo_barras === item.codigo_barras) ||
-          (desc && p.nombre.toLowerCase() === desc.toLowerCase())
+          (rawCode && (p.codigo_barras || '').trim().toLowerCase() === rawCode.toLowerCase()) ||
+          p.nombre.trim().toLowerCase() === desc.toLowerCase()
       );
 
-      const pvp = item.pvp_sugerido || (existing ? existing.precio : +(item.precio_unitario * 1.3).toFixed(2));
+      let finalBarcode = rawCode || (existing?.codigo_barras || '').trim();
+      if (!finalBarcode) {
+        finalBarcode = generateUniqueSku(usedCodes, idx, skuStamp);
+      } else {
+        usedCodes.add(finalBarcode.toLowerCase());
+      }
+
+      const qty = Math.max(0, toFiniteNumber(item.cantidad, 1));
+      const unitCost = Math.max(0, toFiniteNumber(item.precio_unitario, 0));
+      const subtotal = +(qty * unitCost).toFixed(2);
+      const pvp =
+        toFiniteNumber(item.pvp_sugerido, 0) > 0
+          ? +toFiniteNumber(item.pvp_sugerido, 0).toFixed(2)
+          : existing && existing.precio > 0
+          ? existing.precio
+          : +(unitCost * 1.3).toFixed(2);
+
       return {
         ...item,
-        descripcion: desc || 'Producto Facturado',
-        codigo_barras: item.codigo_barras || (existing ? existing.codigo_barras : `SKU-${Date.now().toString().slice(-6)}`),
+        descripcion: desc,
+        codigo_barras: finalBarcode,
+        cantidad: qty,
+        precio_unitario: unitCost,
+        subtotal,
         pvp_sugerido: pvp,
       };
     });
@@ -529,37 +572,58 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
     setupParsedData(SAMPLE_INVOICE_DATA);
   };
 
-  // Item modifications
-  const handleUpdateItemField = (index: number, field: keyof ParsedItem, val: any) => {
-    const updated = [...editItems];
-    const current = { ...updated[index], [field]: val };
+  // Item modifications (keeps numeric fields strictly as finite numbers)
+  const handleUpdateItemField = (index: number, field: keyof NormalizedParsedItem, val: any) => {
+    setValidationError(null);
+    setEditItems((prev) => {
+      const updated = [...prev];
+      const baseItem = updated[index];
+      if (!baseItem) return prev;
 
-    if (field === 'cantidad' || field === 'precio_unitario') {
-      const qty = field === 'cantidad' ? parseFloat(val) || 0 : current.cantidad;
-      const price = field === 'precio_unitario' ? parseFloat(val) || 0 : current.precio_unitario;
-      current.subtotal = +(qty * price).toFixed(2);
-      if (field === 'precio_unitario' && !current.pvp_sugerido) {
-        current.pvp_sugerido = +(price * 1.3).toFixed(2);
+      const current: NormalizedParsedItem = { ...baseItem };
+
+      if (field === 'cantidad') {
+        const qty = Math.max(0, toFiniteNumber(val, 0));
+        current.cantidad = qty;
+        current.subtotal = +(qty * toFiniteNumber(current.precio_unitario, 0)).toFixed(2);
+      } else if (field === 'precio_unitario') {
+        const price = Math.max(0, toFiniteNumber(val, 0));
+        current.precio_unitario = price;
+        current.subtotal = +(toFiniteNumber(current.cantidad, 0) * price).toFixed(2);
+        if (!current.pvp_sugerido || current.pvp_sugerido <= 0) {
+          current.pvp_sugerido = +(price * 1.3).toFixed(2);
+        }
+      } else if (field === 'pvp_sugerido') {
+        current.pvp_sugerido = Math.max(0, toFiniteNumber(val, 0));
+      } else {
+        (current as any)[field] = val;
       }
-    }
 
-    updated[index] = current;
-    setEditItems(updated);
+      updated[index] = current;
+      return updated;
+    });
   };
 
   const handleToggleExento = (index: number) => {
-    const updated = [...editItems];
-    updated[index].exento = !updated[index].exento;
-    setEditItems(updated);
+    setEditItems((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, exento: !item.exento } : item))
+    );
   };
 
   const handleRemoveItem = (index: number) => {
-    setEditItems(editItems.filter((_, i) => i !== index));
+    setEditingCell(null);
+    setValidationError(null);
+    setEditItems((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleAddNewItemRow = () => {
-    const newItem: ParsedItem = {
-      codigo_barras: `SKU-${Date.now().toString().slice(-6)}`,
+    setValidationError(null);
+    const usedCodes = new Set<string>([
+      ...productos.map((p) => (p.codigo_barras || '').trim().toLowerCase()),
+      ...editItems.map((i) => (i.codigo_barras || '').trim().toLowerCase()),
+    ].filter(Boolean));
+    const newItem: NormalizedParsedItem = {
+      codigo_barras: generateUniqueSku(usedCodes, editItems.length),
       descripcion: 'Nuevo Producto Facturado',
       unidad_medida: 'UND',
       cantidad: 1,
@@ -568,19 +632,38 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
       exento: false,
       pvp_sugerido: 1.3,
     };
-    setEditItems([...editItems, newItem]);
+    setEditItems((prev) => [...prev, newItem]);
   };
 
-  // Calculations
-  const calculatedSubtotalNeto = editItems.reduce((acc, i) => acc + i.subtotal, 0);
+  // Calculations (strictly numeric)
+  const calculatedSubtotalNeto = editItems.reduce((acc, i) => acc + toFiniteNumber(i.subtotal, 0), 0);
   const calculatedBaseImponible = editItems
     .filter((i) => !i.exento)
-    .reduce((acc, i) => acc + i.subtotal, 0);
+    .reduce((acc, i) => acc + toFiniteNumber(i.subtotal, 0), 0);
   const calculatedMontoExento = editItems
     .filter((i) => i.exento)
-    .reduce((acc, i) => acc + i.subtotal, 0);
+    .reduce((acc, i) => acc + toFiniteNumber(i.subtotal, 0), 0);
   const calculatedTotalIva = +(calculatedBaseImponible * 0.16).toFixed(2);
   const calculatedTotalFactura = +(calculatedBaseImponible + calculatedTotalIva + calculatedMontoExento).toFixed(2);
+
+  const validateBeforeConfirm = (): string | null => {
+    if (editItems.length === 0) {
+      return 'Debes tener al menos un renglón válido en la factura antes de procesarla.';
+    }
+    for (let i = 0; i < editItems.length; i++) {
+      const it = editItems[i];
+      if (!it.descripcion || !it.descripcion.trim()) {
+        return `El renglón #${i + 1} no tiene descripción. Escribe el nombre del producto para continuar.`;
+      }
+      if (!(toFiniteNumber(it.cantidad, 0) > 0)) {
+        return `Revisa el renglón #${i + 1} ("${it.descripcion}"): la cantidad debe ser mayor a 0.`;
+      }
+      if (!(toFiniteNumber(it.precio_unitario, 0) > 0)) {
+        return `Revisa el renglón #${i + 1} ("${it.descripcion}"): el costo unitario debe ser mayor a $0.00.`;
+      }
+    }
+    return null;
+  };
 
   // Prepare purchase data structure
   const prepareFinalPurchase = () => {
@@ -615,56 +698,22 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
       finalProvNombre = found ? found.nombre : 'Proveedor General';
     }
 
-    const newCatalogProducts: Producto[] = [];
-    const detalles: DetalleCompra[] = editItems.map((item) => {
-      const barcode = item.codigo_barras?.trim() || `SKU-${Date.now().toString().slice(-6)}`;
-      const existing = productos.find(
-        (p) => p.codigo_barras === barcode || p.nombre.toLowerCase() === item.descripcion.toLowerCase()
-      );
-
-      let prodId: number;
-      if (existing) {
-        prodId = existing.id;
-      } else {
-        prodId = Math.max(...productos.map((p) => p.id), 0) + 1 + newCatalogProducts.length;
-        const newProd: Producto = {
-          id: prodId,
-          codigo_barras: barcode,
-          nombre: item.descripcion.trim(),
-          precio: item.pvp_sugerido || +(item.precio_unitario * 1.3).toFixed(2),
-          costo: item.precio_unitario,
-          unidad_medida: item.unidad_medida || 'UND',
-          exento_iva: item.exento,
-        };
-        newCatalogProducts.push(newProd);
-      }
-
-      const itemIva = item.exento ? 0 : +(item.subtotal * 0.16).toFixed(2);
-
-      return {
-        productoId: prodId,
-        productoNombre: item.descripcion.trim(),
-        codigo_barras: barcode,
-        unidad_medida: item.unidad_medida || 'UND',
-        cantidad: item.cantidad,
-        costoUnitario: item.precio_unitario,
-        precioVenta: item.pvp_sugerido || +(item.precio_unitario * 1.3).toFixed(2),
-        subtotal: item.subtotal,
-        exentoIva: item.exento,
-        montoIva: itemIva,
-      };
-    });
+    const { detalles, newCatalogProducts } = prepareCatalogAndDetallesFromParsedItems(editItems, productos);
+    const normalizedCondicion = normalizeCondicionPago(editCondicionPago, 'credito');
+    const safeSucursalId = sucursales.some((s) => s.id === selectedSucursalId)
+      ? selectedSucursalId
+      : resolveDefaultSucursalId(sucursales, 3);
 
     const compraData: Omit<Compra, 'id'> = {
       proveedorId: finalProvId,
       proveedorNombre: finalProvNombre,
-      sucursalId: selectedSucursalId,
+      sucursalId: safeSucursalId,
       numeroFactura: editNumeroFactura.trim() || `FAC-${Date.now().toString().slice(-6)}`,
       numeroControl: editNumeroControl.trim() || undefined,
-      fecha: editFechaFactura || new Date().toISOString(),
-      condicionPago: editCondicionPago,
-      diasCredito: editCondicionPago === 'credito' ? editDiasCredito : undefined,
-      fechaVencimiento: editCondicionPago === 'credito' ? editFechaVencimiento : undefined,
+      fecha: editFechaFactura || new Date().toISOString().split('T')[0],
+      condicionPago: normalizedCondicion,
+      diasCredito: normalizedCondicion === 'credito' ? Math.max(1, Math.round(toFiniteNumber(editDiasCredito, 7))) : undefined,
+      fechaVencimiento: normalizedCondicion === 'credito' ? editFechaVencimiento : undefined,
       subtotalNeto: +calculatedSubtotalNeto.toFixed(2),
       baseImponible: +calculatedBaseImponible.toFixed(2),
       montoExento: +calculatedMontoExento.toFixed(2),
@@ -675,28 +724,31 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
       detalles,
     };
 
-    return { compraData, newCatalogProducts, detalles, finalProvId, finalProvNombre };
+    return { compraData, newCatalogProducts, detalles, finalProvId, finalProvNombre, safeSucursalId, normalizedCondicion };
   };
 
   // Transfer to manual purchase modal
   const handleTransferToManual = () => {
-    if (editItems.length === 0) {
-      alert('Debes tener al menos un renglón en la factura.');
+    const err = validateBeforeConfirm();
+    if (err) {
+      setValidationError(err);
       return;
     }
+    setValidationError(null);
 
-    const { finalProvId, finalProvNombre, detalles, newCatalogProducts } = prepareFinalPurchase();
+    const { finalProvId, finalProvNombre, detalles, newCatalogProducts, safeSucursalId, normalizedCondicion } =
+      prepareFinalPurchase();
 
     onApplyToManualCompra({
       proveedorId: finalProvId,
       proveedorNombre: finalProvNombre,
-      sucursalId: selectedSucursalId,
+      sucursalId: safeSucursalId,
       numeroFactura: editNumeroFactura.trim() || `FAC-${Date.now().toString().slice(-6)}`,
       numeroControl: editNumeroControl.trim(),
       fechaFactura: editFechaFactura,
-      fechaVencimiento: editCondicionPago === 'credito' ? editFechaVencimiento : undefined,
-      diasCredito: editCondicionPago === 'credito' ? editDiasCredito : undefined,
-      condicionPago: editCondicionPago,
+      fechaVencimiento: normalizedCondicion === 'credito' ? editFechaVencimiento : undefined,
+      diasCredito: normalizedCondicion === 'credito' ? editDiasCredito : undefined,
+      condicionPago: normalizedCondicion,
       items: detalles,
       newProducts: newCatalogProducts,
     });
@@ -706,17 +758,24 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
 
   // Direct registration into inventory
   const handleDirectRegister = () => {
-    if (editItems.length === 0) {
-      alert('Debes tener al menos un renglón en la factura.');
+    if (isSubmitting) return;
+    const err = validateBeforeConfirm();
+    if (err) {
+      setValidationError(err);
       return;
     }
 
-    const { compraData, newCatalogProducts } = prepareFinalPurchase();
-    onRegistrarCompraDirecta(compraData, newCatalogProducts);
-    alert(
-      `✅ Factura #${compraData.numeroFactura} registrada con éxito. Se ingresaron ${compraData.detalles.length} productos directamente al inventario de la sucursal seleccionada y se actualizaron los costos y PVPs.`
-    );
-    onClose();
+    setIsSubmitting(true);
+    setValidationError(null);
+    try {
+      const { compraData, newCatalogProducts } = prepareFinalPurchase();
+      onRegistrarCompraDirecta(compraData, newCatalogProducts);
+      onClose();
+    } catch (e: any) {
+      console.error('Error registrando factura directamente:', e);
+      setValidationError(e?.message || 'Ocurrió un error al registrar la factura. Revisa los datos e intenta nuevamente.');
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -1297,10 +1356,22 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
                             <td className="py-2 px-2 text-center">
                               <input
                                 type="number"
-                                step="0.001"
+                                step="any"
                                 min="0.001"
-                                value={item.cantidad}
-                                onChange={(e) => handleUpdateItemField(idx, 'cantidad', e.target.value)}
+                                value={
+                                  editingCell?.idx === idx && editingCell.field === 'cantidad'
+                                    ? editingCell.raw
+                                    : String(item.cantidad)
+                                }
+                                onFocus={() =>
+                                  setEditingCell({ idx, field: 'cantidad', raw: String(item.cantidad) })
+                                }
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setEditingCell({ idx, field: 'cantidad', raw });
+                                  handleUpdateItemField(idx, 'cantidad', raw);
+                                }}
+                                onBlur={() => setEditingCell(null)}
                                 className="w-16 bg-slate-900 border border-slate-700 text-white font-mono text-xs px-2 py-1 rounded text-center focus:border-emerald-500 focus:outline-none"
                               />
                             </td>
@@ -1309,10 +1380,26 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
                             <td className="py-2 px-3 text-right">
                               <input
                                 type="number"
-                                step="0.01"
-                                min="0.01"
-                                value={item.precio_unitario}
-                                onChange={(e) => handleUpdateItemField(idx, 'precio_unitario', e.target.value)}
+                                step="any"
+                                min="0.0001"
+                                value={
+                                  editingCell?.idx === idx && editingCell.field === 'precio_unitario'
+                                    ? editingCell.raw
+                                    : String(item.precio_unitario)
+                                }
+                                onFocus={() =>
+                                  setEditingCell({
+                                    idx,
+                                    field: 'precio_unitario',
+                                    raw: String(item.precio_unitario),
+                                  })
+                                }
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setEditingCell({ idx, field: 'precio_unitario', raw });
+                                  handleUpdateItemField(idx, 'precio_unitario', raw);
+                                }}
+                                onBlur={() => setEditingCell(null)}
                                 className="w-20 bg-slate-900 border border-slate-700 text-white font-mono text-xs px-2 py-1 rounded text-right focus:border-emerald-500 focus:outline-none"
                               />
                             </td>
@@ -1321,10 +1408,28 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
                             <td className="py-2 px-3 text-right">
                               <input
                                 type="number"
-                                step="0.01"
+                                step="any"
                                 min="0.01"
-                                value={item.pvp_sugerido || ''}
-                                onChange={(e) => handleUpdateItemField(idx, 'pvp_sugerido', parseFloat(e.target.value) || 0)}
+                                value={
+                                  editingCell?.idx === idx && editingCell.field === 'pvp_sugerido'
+                                    ? editingCell.raw
+                                    : item.pvp_sugerido
+                                    ? String(item.pvp_sugerido)
+                                    : ''
+                                }
+                                onFocus={() =>
+                                  setEditingCell({
+                                    idx,
+                                    field: 'pvp_sugerido',
+                                    raw: item.pvp_sugerido ? String(item.pvp_sugerido) : '',
+                                  })
+                                }
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setEditingCell({ idx, field: 'pvp_sugerido', raw });
+                                  handleUpdateItemField(idx, 'pvp_sugerido', raw);
+                                }}
+                                onBlur={() => setEditingCell(null)}
                                 className="w-20 bg-slate-900 border border-emerald-500/40 text-emerald-400 font-mono text-xs px-2 py-1 rounded text-right focus:border-emerald-500 focus:outline-none"
                               />
                             </td>
@@ -1423,12 +1528,21 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
                 </div>
               </div>
 
+              {/* Validation Banner */}
+              {validationError && (
+                <div className="bg-rose-950/70 border border-rose-500/50 rounded-xl p-3 text-xs text-rose-200 flex items-center gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{validationError}</span>
+                </div>
+              )}
+
               {/* Action Buttons */}
               <div className="flex flex-col sm:flex-row items-center justify-end gap-3 pt-2">
                 <button
                   type="button"
                   onClick={handleTransferToManual}
-                  className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  disabled={isSubmitting}
+                  className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-semibold border border-slate-700 flex items-center justify-center gap-2 cursor-pointer transition-colors"
                 >
                   <FileText className="w-4 h-4 text-sky-400" />
                   <span>Transferir a Carga Manual (Revisar en Formulario)</span>
@@ -1437,10 +1551,11 @@ export const CargarFacturaModal: React.FC<CargarFacturaModalProps> = ({
                 <button
                   type="button"
                   onClick={handleDirectRegister}
-                  className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 cursor-pointer transition-all"
+                  disabled={isSubmitting}
+                  className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 cursor-pointer transition-all"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>✓ Procesar Factura e Ingresar a Inventario</span>
+                  <span>{isSubmitting ? 'Procesando...' : '✓ Procesar Factura e Ingresar a Inventario'}</span>
                 </button>
               </div>
             </div>

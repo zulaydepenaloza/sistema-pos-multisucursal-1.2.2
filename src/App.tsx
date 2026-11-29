@@ -57,6 +57,7 @@ import {
   updatePedidoOnlineInFirestore,
   subscribeToEmpresaConfig,
   saveEmpresaConfigToFirestore,
+  saveTasaToFirestore,
   getEmpresaConfigFromFirestore,
   subscribeToTiendaConfig,
   saveTiendaConfigToFirestore,
@@ -77,6 +78,7 @@ import {
   resetSystemDataInFirestore,
   syncAllToFirestore,
   subscribeToCloudAuth,
+  isCloudSessionReady,
   CloudAuthUser,
   consolidateSaleItems,
 } from './lib/firebaseClient';
@@ -102,6 +104,14 @@ import {
   FULL_ADMIN_PERMISSIONS,
 } from './lib/security';
 import { findMatchingProveedor, deduplicateProveedoresList, normalizeSupplierRifKey } from './lib/validations';
+import {
+  applyCompraToInventory,
+  applyCompraToProductos,
+  buildCxpFromCompra,
+  getSafeNextNumericId,
+  normalizeCondicionPago,
+  toFiniteNumber,
+} from './lib/invoiceUtils';
 import { getStoredEmpresaConfig, saveEmpresaConfig, hasSetTasaToday, markTasaSetToday, formatUSD, formatBs, DEFAULT_EMPRESA_CONFIG, CLEAN_EMPRESA_CONFIG, isMockDefaultPhone, cleanMobileDigits, fetchLiveBcvRate } from './lib/currency';
 import { ShieldAlert, Lock, ShoppingCart, RefreshCw, Download, X, Globe, Share2, QrCode, Copy, Check, ExternalLink, ShoppingBag, PackageCheck, ArrowRight, Flame, TrendingUp } from 'lucide-react';
 import { StoreQrCode } from './components/StoreQrCode';
@@ -503,7 +513,11 @@ export default function App() {
             fiscalUpdatedAt: new Date().toISOString(),
           };
           saveEmpresaConfig(updated);
-          saveEmpresaConfigToFirestore(updated).catch(() => {});
+          saveEmpresaConfigToFirestore(updated)
+            .then((ok) => {
+              if (!ok) enqueueSyncOp('firestore_empresa', 'firestore_empresa:main', updated);
+            })
+            .catch(() => enqueueSyncOp('firestore_empresa', 'firestore_empresa:main', updated));
           return updated;
         }
         return prev;
@@ -972,22 +986,43 @@ export default function App() {
             return r.ok || r.status === 404;
           }
           case 'firestore_empresa':
+            if (!isCloudSessionReady()) return false;
             return await saveEmpresaConfigToFirestore(op.payload);
+          case 'firestore_tasa':
+            if (!isCloudSessionReady()) return false;
+            return await saveTasaToFirestore(
+              op.payload.tasaCambio,
+              op.payload.fechaTasa,
+              op.payload.ultimaActualizacionTasa,
+              op.payload.fallbackEmpresa
+            );
           case 'firestore_tienda':
+            if (!isCloudSessionReady()) return false;
             return await saveTiendaConfigToFirestore(op.payload);
           case 'firestore_product':
+            if (!isCloudSessionReady()) return false;
             return await saveProductToFirestore(op.payload);
           case 'firestore_delete_product':
+            if (!isCloudSessionReady()) return false;
             return await deleteProductFromFirestore(op.payload.id);
           case 'firestore_inventario':
+            if (!isCloudSessionReady()) return false;
             return await saveInventarioToFirestore(op.payload);
           case 'firestore_sucursales':
+            if (!isCloudSessionReady()) return false;
             return await saveSucursalesToFirestore(op.payload);
           case 'firestore_usuarios':
+            if (!isCloudSessionReady()) return false;
             return await saveUsuariosToFirestore(op.payload);
           case 'firestore_venta': {
+            if (!isCloudSessionReady()) return false;
             const tx = await registrarVentaTransaccional(op.payload);
             return tx.success || Boolean(tx.stockFaltante?.length);
+          }
+          case 'firestore_compra': {
+            if (!isCloudSessionReady()) return false;
+            const tx = await registrarCompraTransaccional(op.payload.compra, op.payload.usuarioNombre);
+            return tx.success;
           }
           default:
             return true;
@@ -1006,7 +1041,7 @@ export default function App() {
       window.removeEventListener('online', runQueueFlush);
       clearInterval(interval);
     };
-  }, [isClientStoreMode, currentUser]);
+  }, [isClientStoreMode, currentUser, cloudUser?.emailVerified]);
 
   // Sync URL parameter with client store view mode
   useEffect(() => {
@@ -1234,8 +1269,8 @@ export default function App() {
       return updated;
     });
 
-    // Heal Firestore at most once per distinct stale payload signature (never inside state updater)
-    if (healPayload) {
+    // Heal Firestore at most once per distinct stale payload signature when cloud session is ready
+    if (healPayload && isCloudSessionReady()) {
       const sig = `${(healPayload as EmpresaConfig).factoryResetAt || ''}::${cloudEmpresa.nombreEmpresa || ''}::${cloudEmpresa.rif || ''}`;
       if (lastHealedSignatureRef.current !== sig) {
         lastHealedSignatureRef.current = sig;
@@ -1412,9 +1447,22 @@ export default function App() {
       return updated;
     });
     if (nextToSave) {
-      saveEmpresaConfigToFirestore(nextToSave).catch((err) =>
-        console.warn('Notice syncing tasaCambio to Firestore:', err)
-      );
+      const ratePayload = {
+        tasaCambio: nextToSave.tasaCambio,
+        fechaTasa: nextToSave.fechaTasa,
+        ultimaActualizacionTasa: nextToSave.ultimaActualizacionTasa,
+        fallbackEmpresa: nextToSave,
+      };
+      saveTasaToFirestore(
+        ratePayload.tasaCambio,
+        ratePayload.fechaTasa,
+        ratePayload.ultimaActualizacionTasa,
+        ratePayload.fallbackEmpresa
+      )
+        .then((ok) => {
+          if (!ok) enqueueSyncOp('firestore_tasa', 'firestore_tasa:main', ratePayload);
+        })
+        .catch(() => enqueueSyncOp('firestore_tasa', 'firestore_tasa:main', ratePayload));
     }
     markTasaSetToday();
 
@@ -1459,9 +1507,12 @@ export default function App() {
       return updated;
     });
     if (nextToSave) {
-      saveEmpresaConfigToFirestore(nextToSave).catch((err) =>
-        console.warn('Notice syncing stockMinimoAlerta to Firestore:', err)
-      );
+      const payload = nextToSave;
+      saveEmpresaConfigToFirestore(payload)
+        .then((ok) => {
+          if (!ok) enqueueSyncOp('firestore_empresa', 'firestore_empresa:main', payload);
+        })
+        .catch(() => enqueueSyncOp('firestore_empresa', 'firestore_empresa:main', payload));
     }
 
     logAuditoria(
@@ -1817,126 +1868,103 @@ export default function App() {
 
   // Handler: Register new purchase from supplier with itemized invoice lines & catalog sync
   const handleRegistrarCompra = (compraData: Omit<Compra, 'id'>, newCatalogProducts?: Producto[]) => {
-    const newId = compras.length + 1;
+    const newId = Math.max(getSafeNextNumericId(compras), Date.now());
+    const normalizedCondicion = normalizeCondicionPago(compraData.condicionPago, 'contado');
+    const safeTotal = Math.max(0, +toFiniteNumber(compraData.total, 0).toFixed(2));
+    const safeDetalles = (Array.isArray(compraData.detalles) ? compraData.detalles : []).map((d) => {
+      const qty = Math.max(0, toFiniteNumber(d.cantidad, 0));
+      const cost = Math.max(0, toFiniteNumber(d.costoUnitario, 0));
+      const pvp = Math.max(0, toFiniteNumber(d.precioVenta, 0));
+      const subtotal = toFiniteNumber(d.subtotal, +(qty * cost).toFixed(2));
+      const montoIva = d.exentoIva ? 0 : toFiniteNumber(d.montoIva, +(subtotal * 0.16).toFixed(2));
+      return {
+        ...d,
+        productoId: Number(d.productoId),
+        cantidad: qty,
+        costoUnitario: cost,
+        precioVenta: pvp,
+        subtotal: +subtotal.toFixed(2),
+        montoIva: +montoIva.toFixed(2),
+      };
+    });
+
     const newCompra: Compra = {
       ...compraData,
       id: newId,
+      condicionPago: normalizedCondicion,
+      total: safeTotal,
+      detalles: safeDetalles,
     };
 
-    setCompras([newCompra, ...compras]);
+    setCompras((prev) => [newCompra, ...prev]);
 
-    const sucursalDest = sucursales.find((s) => s.id === compraData.sucursalId)?.nombre || `Sucursal #${compraData.sucursalId}`;
+    const sucursalDest =
+      sucursales.find((s) => s.id === compraData.sucursalId)?.nombre ||
+      `Sucursal #${compraData.sucursalId}`;
     logAuditoria(
       'Compras',
       'COMPRA',
-      `Factura de compra #${compraData.numeroFactura || newId} registrada a proveedor "${compraData.proveedorNombre}" por ${formatUSD(compraData.total)} (${compraData.detalles.length} renglones)`,
+      `Factura de compra #${compraData.numeroFactura || newId} registrada a proveedor "${compraData.proveedorNombre}" por ${formatUSD(safeTotal)} (${safeDetalles.length} renglones)`,
       {
         sucursal_id: compraData.sucursalId,
         sucursal_nombre: sucursalDest,
-        detalles: `Destino: ${sucursalDest}. Items: ${compraData.detalles.map((d) => `${d.cantidad}x ${d.productoNombre} (Costo: $${d.costoUnitario})`).join(', ')}`,
+        detalles: `Destino: ${sucursalDest}. Items: ${safeDetalles.map((d) => `${d.cantidad}x ${d.productoNombre} (Costo: $${d.costoUnitario})`).join(', ')}`,
       }
     );
 
-    // Update or add products in catalog with new cost, selling price (PVP), unit of measure
-    setProductos((prevProds) => {
-      let nextProds = [...prevProds];
+    // Update or add products in catalog safely & sync touched products to Firestore
+    const { touchedProducts } = applyCompraToProductos(productos, newCompra, newCatalogProducts);
+    setProductos((prevProds) => applyCompraToProductos(prevProds, newCompra, newCatalogProducts).nextProds);
 
-      // Add any newly registered products from invoice lines
-      if (newCatalogProducts && newCatalogProducts.length > 0) {
-        newCatalogProducts.forEach((np) => {
-          if (!nextProds.some((p) => p.id === np.id || (p.codigo_barras && p.codigo_barras === np.codigo_barras))) {
-            nextProds.push(np);
-          }
-        });
-      }
-
-      // Update costs and PVPs for items in this purchase
-      nextProds = nextProds.map((prod) => {
-        const boughtItem = compraData.detalles.find((d) => d.productoId === prod.id || (d.codigo_barras && d.codigo_barras === prod.codigo_barras));
-        if (boughtItem) {
-          return {
-            ...prod,
-            costo: boughtItem.costoUnitario,
-            precio: (boughtItem.precioVenta && boughtItem.precioVenta > 0) ? boughtItem.precioVenta : prod.precio,
-            unidad_medida: boughtItem.unidad_medida || prod.unidad_medida || 'UND',
-            exento_iva: boughtItem.exentoIva !== undefined ? boughtItem.exentoIva : prod.exento_iva,
-          };
-        }
-        return prod;
-      });
-
-      return nextProds;
+    touchedProducts.forEach((prod) => {
+      saveProductToFirestore(prod)
+        .then((ok) => {
+          if (!ok) enqueueSyncOp('firestore_product', `firestore_product:${prod.id}`, prod);
+        })
+        .catch(() => enqueueSyncOp('firestore_product', `firestore_product:${prod.id}`, prod));
     });
 
     // Increment inventory in destination branch (or create inventory row if missing)
-    setInventario((prevInv) => {
-      let nextInv = [...prevInv];
+    setInventario((prevInv) => applyCompraToInventory(prevInv, compraData.sucursalId, safeDetalles));
 
-      compraData.detalles.forEach((boughtItem) => {
-        const existingIdx = nextInv.findIndex(
-          (i) => i.sucursal_id === compraData.sucursalId && i.producto_id === boughtItem.productoId
-        );
-
-        if (existingIdx >= 0) {
-          const curStock = nextInv[existingIdx].stock || 0;
-          nextInv[existingIdx] = {
-            ...nextInv[existingIdx],
-            stock: +(curStock + boughtItem.cantidad).toFixed(3),
-          };
-        } else {
-          const newInvId = Math.max(...nextInv.map((i) => i.id), 0) + 1;
-          nextInv.push({
-            id: newInvId,
-            sucursal_id: compraData.sucursalId,
-            producto_id: boughtItem.productoId,
-            stock: +boughtItem.cantidad.toFixed(3),
-          });
-        }
-      });
-
-      return nextInv;
-    });
-
-    // Create automatic CxP if credit purchase
+    // Create automatic CxP if credit purchase (functional updater & normalized condition)
     const prov =
       proveedores.find((p) => p.id === compraData.proveedorId) ||
       findMatchingProveedor(proveedores, compraData.proveedorNombre);
     const targetProvId = prov ? prov.id : compraData.proveedorId;
     const targetProvNombre = prov ? prov.nombre : compraData.proveedorNombre;
-    if (compraData.condicionPago === 'credito') {
-      const vcto = compraData.fechaVencimiento 
-        ? compraData.fechaVencimiento 
-        : (compraData.diasCredito 
-            ? new Date(new Date(compraData.fecha).getTime() + compraData.diasCredito * 24 * 3600 * 1000).toISOString()
-            : new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString());
 
-      const newCxp: CuentaPorPagar = {
-        id: cxpList.length + 1,
-        proveedorId: targetProvId,
-        proveedorNombre: targetProvNombre,
-        compraId: newId,
-        numeroFactura: compraData.numeroFactura || `FAC-${newId}`,
-        fechaEmision: compraData.fecha,
-        fechaVencimiento: vcto,
-        montoTotal: compraData.total,
-        saldoRestante: compraData.total,
-        estado: 'pendiente',
-        pagos: [],
-        tasaRecepcion: compraData.tasaRecepcion,
-        pagarATasaRecepcion: compraData.pagarATasaRecepcion,
-      };
-      setCxpList([newCxp, ...cxpList]);
+    if (normalizedCondicion === 'credito') {
+      setCxpList((prevCxp) => {
+        const newCxp = buildCxpFromCompra(newCompra, targetProvId, targetProvNombre, prevCxp);
+        return newCxp ? [newCxp, ...prevCxp] : prevCxp;
+      });
 
-      // Update provider balance
       setProveedores((prev) =>
-        prev.map((p) => (p.id === targetProvId ? { ...p, saldoPendiente: +(p.saldoPendiente + compraData.total).toFixed(2) } : p))
+        prev.map((p) =>
+          p.id === targetProvId
+            ? { ...p, saldoPendiente: +(toFiniteNumber(p.saldoPendiente, 0) + safeTotal).toFixed(2) }
+            : p
+        )
       );
     }
 
-    // Persistir compra, incremento de stock y CxP de forma atómica en Firestore
-    registrarCompraTransaccional(newCompra, currentUser?.nombre_completo).catch((err) =>
-      console.warn('Registro atómico de compra Firestore notice:', err)
-    );
+    // Persistir compra, incremento de stock y CxP de forma atómica en Firestore (con cola offline)
+    registrarCompraTransaccional(newCompra, currentUser?.nombre_completo)
+      .then((res) => {
+        if (!res.success) {
+          enqueueSyncOp('firestore_compra', `firestore_compra:cmp_${newCompra.id}`, {
+            compra: newCompra,
+            usuarioNombre: currentUser?.nombre_completo,
+          });
+        }
+      })
+      .catch(() => {
+        enqueueSyncOp('firestore_compra', `firestore_compra:cmp_${newCompra.id}`, {
+          compra: newCompra,
+          usuarioNombre: currentUser?.nombre_completo,
+        });
+      });
   };
 
   // Handler: Transfer Stock between branches with atomic transaction

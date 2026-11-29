@@ -34,6 +34,13 @@ import { formatUSD, formatBs, formatDual } from '../lib/currency';
 import { printCompraViaIframe } from '../lib/ticketPrinter';
 import { CargarFacturaModal } from './CargarFacturaModal';
 import { WholesalePackConverter } from './WholesalePackConverter';
+import {
+  generateUniqueSku,
+  getSafeNextNumericId,
+  normalizeCondicionPago,
+  resolveDefaultSucursalId,
+  toFiniteNumber,
+} from '../lib/invoiceUtils';
 
 interface ComprasManagerProps {
   compras: Compra[];
@@ -60,6 +67,8 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
   const [showScanModal, setShowScanModal] = useState(false);
   const [selectedCompraDetail, setSelectedCompraDetail] = useState<Compra | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [successToast, setSuccessToast] = useState<string | null>(null);
 
   // Draggable Modal State
   const [modalPos, setModalPos] = useState({ x: 0, y: 0 });
@@ -117,7 +126,9 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
     direccion: '',
   });
 
-  const [sucursalDestinoId, setSucursalDestinoId] = useState<number>(3); // Default to Central Warehouse/Store
+  const [sucursalDestinoId, setSucursalDestinoId] = useState<number>(() =>
+    resolveDefaultSucursalId(sucursales, 3)
+  );
   const [numeroFactura, setNumeroFactura] = useState('');
   const [numeroControl, setNumeroControl] = useState('');
   const [fechaFactura, setFechaFactura] = useState(new Date().toISOString().split('T')[0]);
@@ -361,6 +372,7 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
   };
 
   const handleOpenNewModal = () => {
+    setFormError(null);
     const defaultProv = proveedores[0];
     if (defaultProv) {
       setProveedorId(defaultProv.id);
@@ -368,6 +380,9 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
     } else {
       setRifSearchInput('');
     }
+    setSucursalDestinoId((prev) =>
+      sucursales.some((s) => s.id === prev) ? prev : resolveDefaultSucursalId(sucursales, 3)
+    );
     setRifFeedback(null);
     setShowQuickNewProveedor(false);
     const rateHoy = empresaConfig.tasaCambio || 1;
@@ -392,6 +407,7 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
     items: DetalleCompra[];
     newProducts: Producto[];
   }) => {
+    setFormError(null);
     setProveedorId(data.proveedorId);
     const matchedProv = proveedores.find((p) => p.id === data.proveedorId);
     setRifSearchInput(matchedProv?.rif || '');
@@ -399,11 +415,15 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
       matchedProv ? { type: 'success', text: `✓ Proveedor: ${matchedProv.nombre}` } : null
     );
     setShowQuickNewProveedor(false);
-    setSucursalDestinoId(data.sucursalId);
+    setSucursalDestinoId(
+      sucursales.some((s) => s.id === data.sucursalId)
+        ? data.sucursalId
+        : resolveDefaultSucursalId(sucursales, 3)
+    );
     setNumeroFactura(data.numeroFactura);
     setNumeroControl(data.numeroControl);
     setFechaFactura(data.fechaFactura);
-    setCondicionPago(data.condicionPago);
+    setCondicionPago(normalizeCondicionPago(data.condicionPago, 'credito'));
     setTasaRecepcionInput(String(empresaConfig.tasaCambio || 1));
     setPagarATasaRecepcion(false);
 
@@ -418,8 +438,17 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
       setFechaVencimiento(vcto.toISOString().split('T')[0]);
     }
 
-    setItemsCompra(data.items);
-    setNewlyCreatedProducts(data.newProducts);
+    setItemsCompra(
+      (data.items || []).map((it) => ({
+        ...it,
+        cantidad: Math.max(0, toFiniteNumber(it.cantidad, 0)),
+        costoUnitario: Math.max(0, toFiniteNumber(it.costoUnitario, 0)),
+        precioVenta: Math.max(0, toFiniteNumber(it.precioVenta, 0)),
+        subtotal: Math.max(0, toFiniteNumber(it.subtotal, 0)),
+        montoIva: Math.max(0, toFiniteNumber(it.montoIva, 0)),
+      }))
+    );
+    setNewlyCreatedProducts(data.newProducts || []);
     resetItemEntryFields();
     setModalPos({ x: 0, y: 0 });
     setShowScanModal(false);
@@ -701,6 +730,7 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
   };
 
   const handleAddItemToInvoice = () => {
+    setFormError(null);
     const qty = parseFloat(cantidadInput);
     const cost = parseFloat(costoInput);
     const marginFallback = parseFloat(margenPctInput);
@@ -711,23 +741,27 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
         : +(cost * (1 + safeMargin / 100)).toFixed(2);
 
     if (isNaN(qty) || qty <= 0) {
-      alert('Por favor ingresa una cantidad válida mayor a cero (admite fracciones como 0.500, 1.250).');
+      setFormError('Por favor ingresa una cantidad válida mayor a cero (admite fracciones como 0.500, 1.250).');
       return;
     }
 
     if (isNaN(cost) || cost <= 0) {
-      alert('Por favor ingresa un costo unitario válido mayor a cero.');
+      setFormError('Por favor ingresa un costo unitario válido mayor a cero.');
       return;
     }
 
     const trimmedName = productNameInput.trim();
     if (!trimmedName) {
-      alert('Debes indicar la descripción o nombre del producto facturado.');
+      setFormError('Debes indicar la descripción o nombre del producto facturado.');
       return;
     }
 
     let prodId: number;
-    const barcodeTrimmed = barcodeInput.trim() || `SKU-${Date.now().toString().slice(-6)}`;
+    const usedCodes = new Set<string>([
+      ...allCatalogProducts.map((p) => (p.codigo_barras || '').trim().toLowerCase()),
+      ...itemsCompra.map((i) => (i.codigo_barras || '').trim().toLowerCase()),
+    ].filter(Boolean));
+    const barcodeTrimmed = barcodeInput.trim() || generateUniqueSku(usedCodes, itemsCompra.length);
 
     if (selectedProdId === 'new') {
       // Find if already exists by barcode in catalog or newly added items
@@ -737,7 +771,7 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
       if (existing) {
         prodId = existing.id;
       } else {
-        prodId = Date.now();
+        prodId = Math.max(getSafeNextNumericId(allCatalogProducts), Date.now());
         const newProductObj: Producto = {
           id: prodId,
           codigo_barras: barcodeTrimmed,
@@ -860,16 +894,27 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
 
   const handleSubmitCompra = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+
     if (itemsCompra.length === 0) {
-      alert('Debes agregar al menos un artículo a la factura del proveedor.');
+      setFormError('Debes agregar al menos un artículo a la factura del proveedor.');
       return;
     }
 
-    const invalidRowIdx = itemsCompra.findIndex(
+    const sanitizedItems = itemsCompra.map((it) => ({
+      ...it,
+      cantidad: Math.max(0, toFiniteNumber(it.cantidad, 0)),
+      costoUnitario: Math.max(0, toFiniteNumber(it.costoUnitario, 0)),
+      precioVenta: Math.max(0, toFiniteNumber(it.precioVenta, 0)),
+      subtotal: Math.max(0, toFiniteNumber(it.subtotal, 0)),
+      montoIva: Math.max(0, toFiniteNumber(it.montoIva, 0)),
+    }));
+
+    const invalidRowIdx = sanitizedItems.findIndex(
       (it) => !it.productoNombre.trim() || it.cantidad <= 0 || it.costoUnitario <= 0
     );
     if (invalidRowIdx >= 0) {
-      alert(
+      setFormError(
         `Revisa la fila #${invalidRowIdx + 1}: debe tener descripción, cantidad mayor a 0 y costo mayor a 0.`
       );
       return;
@@ -881,19 +926,23 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
         ? [...proveedores, extraProveedor]
         : proveedores;
     const prov = allProvs.find((p) => p.id === proveedorId);
+    const normalizedCondicion = normalizeCondicionPago(condicionPago, 'credito');
+    const safeSucursalId = sucursales.some((s) => s.id === sucursalDestinoId)
+      ? sucursalDestinoId
+      : resolveDefaultSucursalId(sucursales, 3);
 
     onRegistrarCompra(
       {
         proveedorId: prov ? prov.id : proveedorId,
         proveedorNombre: prov ? prov.nombre : 'Proveedor General',
         proveedorRif: prov?.rif || rifSearchInput.trim() || undefined,
-        sucursalId: sucursalDestinoId,
+        sucursalId: safeSucursalId,
         numeroFactura: nroFacturaFinal,
         numeroControl: numeroControl.trim() || undefined,
-        fecha: fechaFactura || new Date().toISOString(),
-        fechaVencimiento: condicionPago === 'credito' ? (fechaVencimiento || undefined) : undefined,
-        diasCredito: condicionPago === 'credito' ? diasCredito : undefined,
-        condicionPago,
+        fecha: fechaFactura || new Date().toISOString().split('T')[0],
+        fechaVencimiento: normalizedCondicion === 'credito' ? (fechaVencimiento || undefined) : undefined,
+        diasCredito: normalizedCondicion === 'credito' ? diasCredito : undefined,
+        condicionPago: normalizedCondicion,
         tasaRecepcion: +tasaRecepcionNum.toFixed(2),
         pagarATasaRecepcion,
         subtotalNeto: +subtotalNeto.toFixed(2),
@@ -903,7 +952,7 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
         total: totalCompra,
         estado: 'completada',
         usuarioNombre: currentUser?.nombre_completo || 'Administrador',
-        detalles: itemsCompra,
+        detalles: sanitizedItems,
       },
       newlyCreatedProducts
     );
@@ -914,7 +963,12 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
     setNumeroFactura('');
     setNumeroControl('');
     resetItemEntryFields();
-    alert(`✅ Factura de Proveedor #${nroFacturaFinal} registrada exitosamente. Se ingresaron los artículos al inventario y se actualizaron los costos y precios de venta.`);
+    setSuccessToast(
+      `Factura #${nroFacturaFinal} registrada (${sanitizedItems.length} productos ingresados a inventario${
+        normalizedCondicion === 'credito' ? ' y deuda agregada a CxP' : ''
+      }).`
+    );
+    setTimeout(() => setSuccessToast(null), 6500);
   };
 
   const filteredCompras = compras.filter(
@@ -962,6 +1016,22 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
           </button>
         </div>
       </div>
+
+      {successToast && (
+        <div className="bg-emerald-950/70 border border-emerald-500/50 rounded-xl p-3.5 text-xs text-emerald-200 flex items-center justify-between gap-3 shadow-lg">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="font-semibold">{successToast}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSuccessToast(null)}
+            className="text-emerald-400 hover:text-white cursor-pointer p-0.5"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Quick Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1155,7 +1225,7 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
               </div>
             </div>
 
-            <form onSubmit={handleSubmitCompra} className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1 custom-scrollbar">
+            <form noValidate onSubmit={handleSubmitCompra} className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1 custom-scrollbar">
               {/* Scan banner shortcut inside manual purchase */}
               <div className="bg-gradient-to-r from-teal-950/40 to-emerald-950/40 border border-emerald-500/30 p-3 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs shadow-inner">
                 <div className="flex items-center gap-2.5">
@@ -2277,6 +2347,13 @@ export const ComprasManager: React.FC<ComprasManagerProps> = ({
                   </div>
                 </div>
               </div>
+
+              {formError && (
+                <div className="bg-rose-950/70 border border-rose-500/50 rounded-xl p-3 text-xs text-rose-200 flex items-center gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
 
               {/* Botones de Acción */}
               <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-800">

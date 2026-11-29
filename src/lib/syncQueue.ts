@@ -3,13 +3,15 @@ export type SyncOpType =
   | 'pedido_create'
   | 'pedido_patch'
   | 'firestore_empresa'
+  | 'firestore_tasa'
   | 'firestore_tienda'
   | 'firestore_product'
   | 'firestore_delete_product'
   | 'firestore_inventario'
   | 'firestore_sucursales'
   | 'firestore_usuarios'
-  | 'firestore_venta';
+  | 'firestore_venta'
+  | 'firestore_compra';
 
 export interface PendingSyncOp {
   opId: string;

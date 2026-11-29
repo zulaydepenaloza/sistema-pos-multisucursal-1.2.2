@@ -243,6 +243,13 @@ export const ConfiguracionView: React.FC<ConfiguracionViewProps> = ({
   };
 
   const handleUploadAllToFirestore = async () => {
+    if (!cloudUser?.emailVerified) {
+      setCloudNotice({
+        type: 'error',
+        text: 'Primero inicia sesión con Google en esta sección para sincronizar con Firestore.',
+      });
+      return;
+    }
     setIsSyncingCloud(true);
     setCloudNotice(null);
     try {
@@ -250,13 +257,19 @@ export const ConfiguracionView: React.FC<ConfiguracionViewProps> = ({
         productos,
         empresaConfig,
         tiendaConfig: tiendaConfig || {
+          habilitada: true,
           nombreTienda: empresaConfig.nombreEmpresa,
           whatsappContacto: empresaConfig.telefono,
-          costoDelivery: 0,
-          montoMinimoDelivery: 0,
+          mensajeBienvenida: '¡Bienvenido a nuestra tienda virtual!',
+          permitePickup: true,
+          permiteDelivery: true,
+          costoDeliveryFijo: 0,
+          deliveryGratisMinimo: 0,
           pagoMovilBanco: '',
           pagoMovilTelefono: '',
-          pagoMovilCedula: '',
+          pagoMovilRif: '',
+          zelleTitular: '',
+          zelleCorreo: '',
         },
         sucursales,
         inventario,
@@ -293,6 +306,13 @@ export const ConfiguracionView: React.FC<ConfiguracionViewProps> = ({
   };
 
   const handleDownloadAllFromFirestore = async () => {
+    if (!cloudUser?.emailVerified) {
+      setCloudNotice({
+        type: 'error',
+        text: 'Primero inicia sesión con Google en esta sección para descargar datos desde Firestore.',
+      });
+      return;
+    }
     setIsDownloadingCloud(true);
     setCloudNotice(null);
     try {

@@ -43,14 +43,32 @@ import {
   getPendingSyncOps,
   clearPendingSyncOps,
 } from '../src/lib/syncQueue';
-import { consolidateSaleItems } from '../src/lib/firebaseClient';
+import {
+  consolidateSaleItems,
+  isCloudSessionReady,
+  saveEmpresaConfigToFirestore,
+  saveTasaToFirestore,
+  sanitizeEmpresaConfigForFirestore,
+  sanitizeTiendaConfigForFirestore,
+  sanitizeProductoForFirestore,
+} from '../src/lib/firebaseClient';
 import { fetchApi } from '../src/lib/apiFetch';
 import {
   findMatchingProveedor,
   deduplicateProveedoresList,
   validateVenezuelanFiscalId,
 } from '../src/lib/validations';
-import { Producto, Usuario } from '../src/types';
+import {
+  applyCompraToInventory,
+  applyCompraToProductos,
+  buildCxpFromCompra,
+  normalizeCondicionPago,
+  normalizeParsedInvoiceData,
+  prepareCatalogAndDetallesFromParsedItems,
+  resolveDefaultSucursalId,
+  toFiniteNumber,
+} from '../src/lib/invoiceUtils';
+import { Compra, Producto, Usuario } from '../src/types';
 
 // Ensure importing server.ts does not attempt to bind port 3000 during tests
 process.env.SKIP_SERVER_LISTEN = '1';
@@ -303,6 +321,123 @@ describe('Respaldos JSON, Consolidación de Ítems, Cola Offline Idempotente y P
     const rifCheck = validateVenezuelanFiscalId('J301234561');
     assert.equal(rifCheck.isValid, true);
     assert.equal(rifCheck.formatted, 'J-30123456-1');
+  });
+});
+
+describe('Procesamiento de Facturas IA, Ingreso a Inventario y Creación de CxP', () => {
+  test('normalizeParsedInvoiceData normaliza condicionPago con tildes/mayúsculas, fechas DD/MM/YYYY y strings numéricos', () => {
+    assert.equal(normalizeCondicionPago('Crédito', 'contado'), 'credito');
+    assert.equal(normalizeCondicionPago('A CRÉDITO 15 DÍAS', 'contado'), 'credito');
+    assert.equal(normalizeCondicionPago('Contado Efectivo', 'credito'), 'contado');
+    assert.equal(toFiniteNumber('1.250,50'), 1250.5);
+    assert.equal(toFiniteNumber('12,5'), 12.5);
+
+    const normalized = normalizeParsedInvoiceData({
+      proveedorNombre: '  Alimentos Delta C.A.  ',
+      numeroFactura: '000991',
+      fechaFactura: '28/11/2026',
+      fechaVencimiento: 'invalid-date-never-throws',
+      condicionPago: 'Crédito',
+      diasCredito: '14',
+      items: [
+        {
+          codigo_barras: '',
+          descripcion: 'Pasta Corta 500g',
+          unidad_medida: 'Kilos',
+          cantidad: '10,5',
+          precio_unitario: '1,20',
+          subtotal: null,
+          exento: 'EXENTO',
+        },
+        {
+          codigo_barras: '',
+          descripcion: 'Aceite Vegetal 1L',
+          unidad_medida: 'Litros',
+          cantidad: 4,
+          precio_unitario: 0,
+          subtotal: '12.00',
+          exento: false,
+        },
+      ],
+    });
+
+    assert.equal(normalized.condicionPago, 'credito');
+    assert.equal(normalized.fechaFactura, '2026-11-28');
+    assert.equal(normalized.diasCredito, 14);
+    assert.equal(normalized.items.length, 2);
+    assert.equal(normalized.items[0].cantidad, 10.5);
+    assert.equal(normalized.items[0].precio_unitario, 1.2);
+    assert.equal(normalized.items[0].subtotal, 12.6);
+    assert.equal(normalized.items[0].exento, true);
+    assert.equal(normalized.items[0].unidad_medida, 'KG');
+    assert.equal(normalized.items[1].precio_unitario, 3);
+    assert.equal(normalized.items[1].unidad_medida, 'L');
+    assert.equal(normalized.montoExento, 12.6);
+    assert.equal(normalized.baseImponible, 12);
+    assert.equal(normalized.totalIva, 1.92);
+    assert.equal(normalized.totalFactura, 26.52);
+  });
+
+  test('prepareCatalogAndDetallesFromParsedItems asigna SKUs únicos a múltiples productos sin código y actualiza inventario y CxP sin fallar', () => {
+    const existingCatalog: Producto[] = [
+      { id: 1, codigo_barras: '7590001', nombre: 'Harina Maíz', precio: 1.5, costo: 1.0 },
+    ];
+
+    const normalized = normalizeParsedInvoiceData({
+      proveedorNombre: 'Distribuidora Central',
+      numeroFactura: 'FAC-8821',
+      fechaFactura: '2026-11-28',
+      condicionPago: 'CRÉDITO',
+      diasCredito: 7,
+      items: [
+        { codigo_barras: '', descripcion: 'Producto Nuevo A', cantidad: '5', precio_unitario: '2.00', exento: true },
+        { codigo_barras: '', descripcion: 'Producto Nuevo B', cantidad: '3.5', precio_unitario: '4.00', exento: false },
+        { codigo_barras: '7590001', descripcion: 'Harina Maíz', cantidad: '10', precio_unitario: '1.10', exento: true },
+      ],
+    });
+
+    const { detalles, newCatalogProducts } = prepareCatalogAndDetallesFromParsedItems(
+      normalized.items,
+      existingCatalog
+    );
+
+    assert.equal(newCatalogProducts.length, 2);
+    assert.notEqual(newCatalogProducts[0].codigo_barras, newCatalogProducts[1].codigo_barras);
+    assert.notEqual(newCatalogProducts[0].id, newCatalogProducts[1].id);
+
+    const compra: Compra = {
+      id: 1001,
+      proveedorId: 5,
+      proveedorNombre: 'Distribuidora Central',
+      sucursalId: 3,
+      numeroFactura: 'FAC-8821',
+      fecha: '2026-11-28',
+      condicionPago: 'Crédito' as any,
+      diasCredito: 7,
+      total: normalized.totalFactura,
+      estado: 'completada',
+      // Simular cantidades editadas como string antes de llegar al manejador
+      detalles: detalles.map((d) => ({ ...d, cantidad: String(d.cantidad) as any })),
+    };
+
+    const { nextProds } = applyCompraToProductos(existingCatalog, compra, newCatalogProducts);
+    assert.equal(nextProds.length, 3);
+    assert.equal(nextProds.find((p) => p.id === 1)?.costo, 1.1);
+
+    const initialInv = [{ id: 1, sucursal_id: 3, producto_id: 1, stock: 2 }];
+    const nextInv = applyCompraToInventory(initialInv, 3, compra.detalles);
+    assert.equal(nextInv.length, 3);
+    assert.equal(nextInv.find((i) => i.producto_id === 1)?.stock, 12);
+    assert.equal(nextInv.find((i) => i.producto_id === newCatalogProducts[0].id)?.stock, 5);
+    assert.equal(nextInv.find((i) => i.producto_id === newCatalogProducts[1].id)?.stock, 3.5);
+
+    const cxp = buildCxpFromCompra(compra, 5, 'Distribuidora Central', []);
+    assert.ok(cxp);
+    assert.equal(cxp?.numeroFactura, 'FAC-8821');
+    assert.equal(cxp?.saldoRestante, normalized.totalFactura);
+    assert.equal(cxp?.estado, 'pendiente');
+
+    assert.equal(resolveDefaultSucursalId([{ id: 10, nombre: 'Tienda Principal', tipo: 'tienda' }], 3), 10);
   });
 });
 
@@ -705,5 +840,82 @@ describe('Seguridad Backend HTTP, Fail-Closed Secrets, Autorización y Licenciam
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test('Firestore client omite escrituras sin sesión Google verificada y sanitiza payloads según blueprint/rules', async () => {
+    assert.equal(isCloudSessionReady(), false);
+
+    // Must safely skip unauthenticated writes instead of firing failing Firestore mutations
+    const empSaved = await saveEmpresaConfigToFirestore({
+      nombreEmpresa: 'Test',
+      rif: 'J-12345678-9',
+      direccionFiscal: 'Caracas',
+      telefono: '04141234567',
+      nombreTienda1: 'T1',
+      nombreTienda2: 'T2',
+      nombreOficina: 'Oficina',
+      tasaCambio: 60,
+      fechaTasa: '28/11/2026',
+      ultimaActualizacionTasa: new Date().toISOString(),
+    });
+    assert.equal(empSaved, false);
+
+    const tasaSaved = await saveTasaToFirestore(60.5, '28/11/2026', new Date().toISOString());
+    assert.equal(tasaSaved, false);
+
+    // Sanitizer enforces field bounds, clears huge data: URI logos, and respects factoryResetAt invariant
+    const sanitizedEmp = sanitizeEmpresaConfigForFirestore({
+      nombreEmpresa: 'E'.repeat(250),
+      rif: 'J-99999999-0',
+      direccionFiscal: 'D'.repeat(400),
+      telefono: '0'.repeat(120),
+      logoUrl: `data:image/png;base64,${'A'.repeat(2500)}`,
+      piePaginaTicket: 'P'.repeat(350),
+      nombreTienda1: 'Suc 1',
+      nombreTienda2: 'Suc 2',
+      nombreOficina: 'Oficina',
+      tasaCambio: -10,
+      fechaTasa: '28/11/2026',
+      ultimaActualizacionTasa: new Date().toISOString(),
+      factoryResetAt: '2026-11-28T10:00:00.000Z',
+      fiscalUpdatedAt: '2026-11-27T10:00:00.000Z',
+      stockMinimoAlerta: 2000000,
+    });
+    assert.equal(sanitizedEmp.nombreEmpresa, '');
+    assert.equal(sanitizedEmp.rif, '');
+    assert.equal(sanitizedEmp.logoUrl, '');
+    assert.equal(sanitizedEmp.tasaCambio, 0);
+    assert.equal(sanitizedEmp.stockMinimoAlerta, 1000000);
+
+    // Tienda sanitizer drops undocumented keys like legacy costoDelivery
+    const sanitizedTienda = sanitizeTiendaConfigForFirestore({
+      habilitada: true,
+      nombreTienda: 'Mi Tienda',
+      costoDeliveryFijo: 3,
+      costoDelivery: 99,
+      montoMinimoDelivery: 50,
+    } as any);
+    assert.equal(sanitizedTienda.costoDeliveryFijo, 3);
+    assert.equal((sanitizedTienda as any).costoDelivery, undefined);
+    assert.equal((sanitizedTienda as any).montoMinimoDelivery, undefined);
+
+    // Producto sanitizer clamps lengths and strips oversized base64 images
+    const sanitizedProd = sanitizeProductoForFirestore(
+      {
+        id: 55,
+        codigo_barras: '7590055',
+        nombre: 'N'.repeat(250),
+        precio: -5,
+        costo: 2,
+        unidad_medida: 'UND',
+        imagen: `data:image/jpeg;base64,${'B'.repeat(2500)}`,
+        stock_minimo: 5000000,
+      },
+      false
+    );
+    assert.equal(sanitizedProd.nombre.length, 200);
+    assert.equal(sanitizedProd.precio, 0);
+    assert.equal(sanitizedProd.imagen, '');
+    assert.equal(sanitizedProd.stock_minimo, 1000000);
   });
 });
